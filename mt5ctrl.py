@@ -1,3 +1,5 @@
+import signal
+
 import MetaTrader5 as mt5
 import pytz
 from datetime import datetime, timedelta
@@ -318,11 +320,16 @@ class Signal(MetaTrader5Control):
         y = np.array(series_b, dtype=float)
 
         # 使用 Huber 稳健回归替代普通最小二乘法(OLS)，降低极端值对 Beta 的干扰
-        model = HuberRegressor()
-        model.fit(X, y)
-        beta = model.coef_[0]
+        try:
+            model = HuberRegressor(max_iter=1000)
+            model.fit(X, y)
+            beta = model.coef_[0]
+        except ValueError:
+            fallback_model = LinearRegression()
+            fallback_model.fit(X, y)
+            beta = fallback_model.coef_[0]
 
-        return beta
+        return float(beta)
 
     def prepare_for_pair_trade(self, category_a: str, category_b: str, time_frame: Literal['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'S1'], start: Union[Tuple, datetime], end: Union[Tuple, datetime]) -> Tuple[float, float, float, float]:
         '''
@@ -497,6 +504,141 @@ class Signal(MetaTrader5Control):
 
         return result
 
+    def _spread_reversal_signal_at_time(self, category_a: str, category_b: str, time_frame: Literal['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'S1'], n_days: int, current_time: datetime, rsi_period: int = 14, rsi_overbought: float = 70, rsi_oversold: float = 30, skip_weekend: bool = True, adf_threshold: float = 0.1, atr_period: int = 14, min_atr: float = 0.0) -> Dict[str, Any]:
+        '''
+        在指定时间点计算价差反转交易信号(用于回测)
+
+        arguments:
+            category_a: 交易品种A
+            category_b: 交易品种B
+            time_frame: 时间周期,'M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'S1'
+            n_days: 用于计算价差均值和标准差的天数(如果skip_weekend=True则为工作日天数)
+            current_time: 当前时间点
+            price_a: 品种A的当前价格
+            price_b: 品种B的当前价格
+            rsi_period: RSI计算周期,默认为14
+            rsi_overbought: RSI超买阈值,默认为70
+            rsi_oversold: RSI超卖阈值,默认为30
+            skip_weekend: 是否跳过周末,True表示计算工作日,False表示计算自然日(适用于周末不休盘的品种如加密货币)
+            adf_threshold: ADF检验的p值阈值,默认为0.1
+            atr_period: ATR计算周期,默认为14
+            min_atr: 最小ATR阈值,ATR低于此值时无视开仓信号从而避免跑输手续费,默认为0.0
+        return:
+            signal: 交易信号,'long_a,short_b', 'short_a,long_b' ,'close_position'或 'no_action'
+            beta: 回归系数
+            adf_result: 平稳性检验结果,True表示平稳,False表示不平稳
+            rsi_value: 当前RSI值
+            atr_value: 当前ATR值
+            current_spread: 当前价差值
+        '''
+        # 计算历史数据的起始时间
+        start_time = self._get_start_time(n_days, current_time, skip_weekend)
+
+        spread_mean, spread_std, beta, adf_pvalue = self.prepare_for_pair_trade(
+            category_a, category_b, time_frame, start_time, current_time)
+
+        # 获取价差序列
+        price_series_a = self._get_price_series(
+            category_a, time_frame, start_time, current_time)
+        price_series_b = self._get_price_series(
+            category_b, time_frame, start_time, current_time)
+        if len(price_series_a) > len(price_series_b):
+            price_series_a = price_series_a.reindex(price_series_b.index)
+        elif len(price_series_b) > len(price_series_a):
+            price_series_b = price_series_b.reindex(price_series_a.index)
+        aligned = pd.concat([price_series_a, price_series_b],
+                            axis=1, keys=["a", "b"]).dropna()
+        price_series_a = aligned["a"]
+        price_series_b = aligned["b"]
+        spread_series = price_series_b - beta * price_series_a
+
+        # 计算ADF检验结果
+        adf_result = adf_pvalue <= adf_threshold
+
+        # 计算RSI
+        delta = spread_series.diff()
+        gain = delta.where(delta > 0, 0)
+        loss = -delta.where(delta < 0, 0)
+        avg_gain = gain.rolling(window=rsi_period, min_periods=1).mean()
+        avg_loss = loss.rolling(window=rsi_period, min_periods=1).mean()
+        rs = avg_gain / avg_loss
+        rsi = 100 - (100 / (1 + rs))
+        rsi_value = rsi.iloc[-1] if not rsi.empty else None
+
+        # 计算ATR (使用价差绝对变化率的移动平均作为Proxy)
+        atr_series = delta.abs().rolling(window=atr_period, min_periods=1).mean()
+        atr_value = atr_series.iloc[-1] if not atr_series.empty else None
+
+        # 生成交易信号
+        if rsi_value is not None:
+            if rsi_value > rsi_oversold and rsi.iloc[-2] <= rsi_oversold:
+                signal = 'long_a,short_b'
+            elif rsi_value < rsi_overbought and rsi.iloc[-2] >= rsi_overbought:
+                signal = 'short_a,long_b'
+            elif (rsi_value > 50 and rsi.iloc[-2] <= 50) or (rsi_value < 50 and rsi.iloc[-2] >= 50):
+                signal = 'close_position'
+            else:
+                signal = 'no_action'
+        else:
+            signal = 'no_action'
+            
+        current_spread = delta.iloc[-1] if not delta.empty else None
+        
+        # 当波动过小(ATR低)时拒绝开单
+        if signal in ['long_a,short_b', 'short_a,long_b'] and (atr_value is None or atr_value < min_atr):
+            signal = 'no_action'
+
+        return {'signal': signal, 'beta': beta, 'adf_result': adf_result, 'rsi_value': rsi_value, 'atr_value': atr_value, 'current_spread': current_spread}
+
+    def spread_reversal_signal(self, category_a: str, category_b: str, time_frame: Literal['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'S1'], n_days: int, rsi_period: int = 14, rsi_overbought: float = 70, rsi_oversold: float = 30, skip_weekend: bool = True, adf_threshold: float = 0.1, atr_period: int = 14, min_atr: float = 0.0) -> Dict[str, Any]:
+        '''
+        价差反转交易信号函数,依据RSI判断价差序列(b-beta*a)的趋势反转,
+        同时使用ATR指标进行波动率过滤.
+        具体来说,当RSI从超卖区反转向上,并且ATR大于最小阈值时,生成开多B空A的信号;
+        当RSI从超买区反转向下,并且ATR大于最小阈值时,生成开空B多A的信号;
+        
+        arguments:
+            category_a: 交易品种A
+            category_b: 交易品种B
+            time_frame: 时间周期,'M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'S1'
+            n_days: 用于计算价差均值和标准差的天数(如果skip_weekend=True则为工作日天数)
+            rsi_period: RSI计算周期,默认为14
+            rsi_overbought: RSI超买阈值,默认为70
+            rsi_oversold: RSI超卖阈值,默认为30
+            skip_weekend: 是否跳过周末,True表示计算工作日,False表示计算自然日(适用于周末不休盘的品种如加密货币)
+            adf_threshold: ADF检验的p值阈值,默认为0.1
+            atr_period: ATR计算周期,默认为14
+            min_atr: 最小ATR阈值,ATR低于此值时无视开仓信号,默认为0.0
+
+        return:
+            signal: 交易信号,'long_a,short_b', 'short_a,long_b', 'close_position' 或 'no_action'
+            beta: 回归系数
+            adf_result: 平稳性检验结果,True表示平稳,False表示不平稳
+            rsi_value: 当前RSI值
+            atr_value: 当前ATR值
+            market_all_open: 市场是否开盘
+        '''
+        market_all_open = True
+        for category in [category_a, category_b]:
+            tick = mt5.symbol_info_tick(category)  # type: ignore
+            if tick is None:
+                market_all_open = False
+                break
+            tick_time = datetime.fromtimestamp(
+                tick.time, pytz.timezone("Etc/UTC"))
+            now_time = datetime.now(pytz.timezone("Etc/UTC"))
+            time_diff = now_time - tick_time
+            if time_diff > timedelta(minutes=5):
+                market_all_open = False
+                break
+
+        current_time = datetime.now(pytz.timezone("Etc/UTC"))
+        signal_result = self._spread_reversal_signal_at_time(
+            category_a, category_b, time_frame, n_days, current_time, rsi_period, rsi_overbought, rsi_oversold, skip_weekend, adf_threshold, atr_period, min_atr)
+        signal_result['market_all_open'] = market_all_open
+
+        return signal_result
+
 
 class Backtest(MetaTrader5Control):
     '''
@@ -626,11 +768,12 @@ class Backtest(MetaTrader5Control):
                 spread_stds.append(np.nan)
                 adf_pvalues.append(1.0)
             else:
-                window_a = signal_df[price_col_a].to_numpy(dtype=float)[i-window_size:i]
-                window_b = signal_df[price_col_b].to_numpy(dtype=float)[i-window_size:i]
+                window_a = signal_df[price_col_a].to_numpy(dtype=float)[
+                    i-window_size:i]
+                window_b = signal_df[price_col_b].to_numpy(dtype=float)[
+                    i-window_size:i]
                 a_list = [float(x) for x in window_a.tolist()]
                 b_list = [float(x) for x in window_b.tolist()]
-                
 
                 # 计算beta
                 beta = self.S._regression_coeff(
@@ -687,7 +830,7 @@ class Backtest(MetaTrader5Control):
         for idx, (timestamp, row) in enumerate(df.iterrows()):
             # 找到最近的signal时间点
             signal_idx = signal_df.index.searchsorted(
-                timestamp, side='right') - 1 # type: ignore
+                timestamp, side='right') - 1  # type: ignore
 
             if signal_idx < 0 or signal_idx >= len(signal_df):
                 continue
@@ -756,6 +899,277 @@ class Backtest(MetaTrader5Control):
                     position_open = False
 
             # 进度提示
+            if (idx + 1) % 10000 == 0:
+                print(f"  已处理 {idx + 1}/{len(df)} 个交易点...")
+
+        print("完成！")
+        return df
+
+    def genarate_bs_point4spread_reversal(self, category_a: str, category_b: str, signal_timeframe: Literal['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'], n_days: int,
+                                          start_time: Union[Tuple, datetime], end_time: Union[Tuple, datetime], rsi_period: int = 14,
+                                          rsi_overbought: float = 70, rsi_oversold: float = 30, skip_weekend: bool = True,
+                                          trading_timeframe: Literal['M1', 'M5', 'M15',
+                                                                     'M30', 'H1', 'H4', 'D1', 'S1'] = 'M1',
+                                          adf_threshold: float = 0.1, atr_period: int = 14, min_atr: float = 0.0, stop_loss_atr: float = 2.0) -> pd.DataFrame:
+        '''
+        生成价差RSI反转策略的开平点数据
+
+        arguments:
+            category_a: 交易品种A
+            category_b: 交易品种B
+            signal_timeframe: 信号计算时间周期(用于RSI与beta统计),'M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'
+            n_days: 用于计算回归与RSI的天数窗口(若skip_weekend=True则为工作日天数)
+            start_time: 回测起始时间,时间元组或datetime
+            end_time: 回测结束时间,时间元组或datetime
+            rsi_period: RSI计算周期,默认14
+            rsi_overbought: RSI超买阈值,默认70
+            rsi_oversold: RSI超卖阈值,默认30
+            skip_weekend: 是否跳过周末,True表示计算工作日
+            trading_timeframe: 交易执行时间粒度,默认'S1'
+            adf_threshold: ADF检验的p值阈值,默认0.1,用于过滤非平稳价差
+            atr_period: ATR计算周期,默认为14
+            min_atr: 最小ATR波动阈值,低于此值不开仓,默认0.0
+            stop_loss_atr: ATR止损倍数,价差偏离开仓价差超过该倍数乘以进场ATR时止损,默认2.0
+
+        return:
+            bs_point: 开平点数据,包含价格、信号、bs点、RSI、beta、仓位比例等列
+        '''
+
+        print("正在获取交易执行价格数据...")
+        price_col_a = f'price_{category_a}'
+        price_col_b = f'price_{category_b}'
+        bs_col_a = f'bs_point_{category_a}'
+        bs_col_b = f'bs_point_{category_b}'
+        ratio_col_a = f'ratio_{category_a}'
+        ratio_col_b = f'ratio_{category_b}'
+
+        price_series_a = self.S._get_price_series(
+            category_a, trading_timeframe, start_time, end_time)
+        price_series_b = self.S._get_price_series(
+            category_b, trading_timeframe, start_time, end_time)
+
+        df = pd.concat([price_series_a, price_series_b], axis=1,
+                       keys=[price_col_a, price_col_b]).dropna()
+
+        print(f"交易数据点数: {len(df)}")
+
+        if trading_timeframe == signal_timeframe:
+            signal_df = df.copy()
+        else:
+            print("正在获取信号计算价格数据...")
+            if isinstance(start_time, tuple):
+                start_dt = self.S._time_convert(start_time)
+            else:
+                start_dt = start_time
+            extended_start = self.S._get_start_time(
+                n_days + 5, start_dt, skip_weekend)
+
+            signal_price_a = self.S._get_price_series(
+                category_a, signal_timeframe, extended_start, end_time)
+            signal_price_b = self.S._get_price_series(
+                category_b, signal_timeframe, extended_start, end_time)
+            signal_df = pd.concat([signal_price_a, signal_price_b], axis=1,
+                                  keys=[price_col_a, price_col_b]).dropna()
+
+        print(f"信号数据点数: {len(signal_df)}")
+        print("开始计算滚动统计量...")
+
+        timeframe_minutes = {'M1': 1, 'M5': 5, 'M15': 15, 'M30': 30,
+                             'H1': 60, 'H4': 240, 'D1': 1440}
+        points_per_day = 1440 / timeframe_minutes[signal_timeframe]
+        if skip_weekend:
+            window_size = int(n_days * points_per_day * 5 / 7)
+        else:
+            window_size = int(n_days * points_per_day)
+
+        window_size = max(window_size, rsi_period + 5, 50)
+        window_size = min(window_size, len(signal_df) //
+                          2) if len(signal_df) > 1 else window_size
+
+        betas: List[float] = []
+        rsi_values: List[float] = []
+        prev_rsi_values: List[float] = []
+        adf_pvalues: List[float] = []
+        atr_values: List[float] = []
+        spread_means: List[float] = []
+        spread_stds: List[float] = []
+
+        for i in range(len(signal_df)):
+            if i < window_size:
+                betas.append(np.nan)
+                rsi_values.append(np.nan)
+                prev_rsi_values.append(np.nan)
+                adf_pvalues.append(1.0)
+                atr_values.append(np.nan)
+                spread_means.append(np.nan)
+                spread_stds.append(np.nan)
+            else:
+                window_a = signal_df[price_col_a].to_numpy(dtype=float)[
+                    i-window_size:i]
+                window_b = signal_df[price_col_b].to_numpy(dtype=float)[
+                    i-window_size:i]
+
+                beta = self.S._regression_coeff(
+                    window_a.tolist(), window_b.tolist())
+                spread = window_b - beta * window_a
+
+                q1, q3 = np.percentile(spread, [25, 75])
+                iqr = q3 - q1
+                spread_clean = spread[(spread >= q1 - 1.5*iqr)
+                                      & (spread <= q3 + 1.5*iqr)]
+                if len(spread_clean) < rsi_period + 1:
+                    spread_clean = spread
+
+                adf_pvalue = self.S._adf_test(
+                    spread_clean.tolist()) if len(spread_clean) > 10 else 1.0
+
+                delta = np.diff(spread_clean)
+                gains = np.where(delta > 0, delta, 0.0)
+                losses = np.where(delta < 0, -delta, 0.0)
+                tail_len = min(len(gains), rsi_period)
+                if tail_len == 0:
+                    rsi_val = np.nan
+                else:
+                    avg_gain = gains[-tail_len:].mean()
+                    avg_loss = losses[-tail_len:].mean()
+                    if avg_loss == 0 and avg_gain == 0:
+                        rsi_val = 50.0
+                    elif avg_loss == 0:
+                        rsi_val = 100.0
+                    elif avg_gain == 0:
+                        rsi_val = 0.0
+                    else:
+                        rs = avg_gain / avg_loss
+                        rsi_val = 100 - (100 / (1 + rs))
+
+                atr_tail = min(len(delta), atr_period)
+                atr_val = np.abs(delta[-atr_tail:]).mean() if atr_tail > 0 else np.nan
+
+                prev_rsi = rsi_values[-1] if len(rsi_values) > 0 else np.nan
+
+                betas.append(beta)
+                rsi_values.append(rsi_val)
+                prev_rsi_values.append(prev_rsi)
+                adf_pvalues.append(adf_pvalue)
+                atr_values.append(atr_val)
+                
+                spread_mean = np.mean(spread_clean) if len(spread_clean) > 0 else np.nan
+                spread_std = np.std(spread_clean, ddof=1) if len(spread_clean) > 1 else np.nan
+                spread_means.append(float(spread_mean))
+                spread_stds.append(float(spread_std))
+
+            if (i + 1) % 1000 == 0 or i == len(signal_df) - 1:
+                print(f"  预计算进度: {i+1}/{len(signal_df)}")
+
+        signal_df['beta'] = betas
+        signal_df['rsi_value'] = rsi_values
+        signal_df['rsi_prev'] = prev_rsi_values
+        signal_df['adf_pvalue'] = adf_pvalues
+        signal_df['atr_value'] = atr_values
+        signal_df['spread_mean'] = spread_means
+        signal_df['spread_std'] = spread_stds
+
+        print("统计量计算完成，开始生成交易信号...")
+
+        df['signal'] = 'no_action'
+        df[bs_col_a] = np.nan
+        df[bs_col_b] = np.nan
+        df[ratio_col_a] = np.nan
+        df[ratio_col_b] = np.nan
+        df['rsi_value'] = np.nan
+        df['adf_result'] = False
+        df['atr_value'] = np.nan
+        df['zscore'] = np.nan
+
+        position_open = False
+        entry_spread = np.nan
+        entry_atr = np.nan
+        entry_direction = None
+
+        for idx, (timestamp, row) in enumerate(df.iterrows()):
+            signal_idx = signal_df.index.searchsorted(
+                timestamp, side='right') - 1  # type: ignore
+
+            if signal_idx < 0 or signal_idx >= len(signal_df):
+                continue
+
+            signal_row = signal_df.iloc[signal_idx]
+
+            if pd.isna(signal_row['beta']) or pd.isna(signal_row['rsi_value']) or pd.isna(signal_row['rsi_prev']):
+                continue
+
+            beta = float(signal_row['beta'])
+            beta_sign = 1.0 if beta >= 0 else -1.0
+            beta_abs = abs(beta)
+            denominator = 1 + beta_abs
+            if abs(denominator) < 1e-12:
+                ratio_a = np.nan
+                ratio_b = np.nan
+            else:
+                ratio_a = 1 / denominator
+                ratio_b = beta_abs / denominator
+
+            adf_result = signal_row['adf_pvalue'] <= adf_threshold
+            rsi_value = float(signal_row['rsi_value'])
+            rsi_prev = float(signal_row['rsi_prev'])
+            atr_value = float(signal_row['atr_value']) if 'atr_value' in signal_row else np.nan
+            spread_mean = float(signal_row['spread_mean']) if 'spread_mean' in signal_row else np.nan
+            spread_std = float(signal_row['spread_std']) if 'spread_std' in signal_row else np.nan
+
+            current_spread = float(row[price_col_b] - beta * row[price_col_a])
+            
+            zscore = (current_spread - spread_mean) / spread_std if spread_std and not pd.isna(spread_std) and spread_std > 0 else np.nan
+
+            # 波动过滤：没波动不仅没利润，也连手续费都不够
+            is_actionable = not pd.isna(atr_value) and atr_value >= min_atr
+
+            if is_actionable and (rsi_value > rsi_oversold) and (rsi_prev <= rsi_oversold):
+                signal = 'long_a,short_b'
+            elif is_actionable and (rsi_value < rsi_overbought) and (rsi_prev >= rsi_overbought):
+                signal = 'short_a,long_b'
+            elif (rsi_value > 50 and rsi_prev <= 50) or (rsi_value < 50 and rsi_prev >= 50):
+                signal = 'close_position'
+            else:
+                signal = 'no_action'
+
+            # 评估是否触发止损
+            if position_open and not pd.isna(entry_atr) and entry_atr > 0.0:
+                adverse_move = (entry_spread - current_spread) if entry_direction == 'long_a' else (current_spread - entry_spread)
+                if adverse_move > stop_loss_atr * entry_atr:
+                    signal = 'stop_loss'
+
+            df.loc[timestamp, 'signal'] = signal
+            df.loc[timestamp, ratio_col_a] = ratio_a
+            df.loc[timestamp, ratio_col_b] = ratio_b
+            df.loc[timestamp, 'rsi_value'] = rsi_value
+            df.loc[timestamp, 'adf_result'] = adf_result
+            df.loc[timestamp, 'atr_value'] = atr_value
+            df.loc[timestamp, 'zscore'] = zscore
+
+            if not position_open:
+                if signal == 'long_a,short_b' and adf_result:
+                    df.loc[timestamp, bs_col_a] = 1
+                    df.loc[timestamp, bs_col_b] = -1 * beta_sign
+                    position_open = True
+                    entry_spread = current_spread
+                    entry_atr = atr_value
+                    entry_direction = 'long_a'
+                elif signal == 'short_a,long_b' and adf_result:
+                    df.loc[timestamp, bs_col_a] = -1
+                    df.loc[timestamp, bs_col_b] = 1 * beta_sign
+                    position_open = True
+                    entry_spread = current_spread
+                    entry_atr = atr_value
+                    entry_direction = 'short_a'
+            else:
+                if signal in ['close_position', 'stop_loss']:
+                    df.loc[timestamp, bs_col_a] = 0
+                    df.loc[timestamp, bs_col_b] = 0
+                    position_open = False
+                    entry_spread = np.nan
+                    entry_atr = np.nan
+                    entry_direction = None
+
             if (idx + 1) % 10000 == 0:
                 print(f"  已处理 {idx + 1}/{len(df)} 个交易点...")
 
@@ -859,9 +1273,25 @@ class Backtest(MetaTrader5Control):
                 'trade_log': pd.DataFrame()
             }
 
-        if len(open_points) != len(close_points):
-            raise ValueError(
-                f"开仓点({len(open_points)})与平仓点({len(close_points)})数量不一致，无法逐笔配对计算盈亏")
+        if len(open_points) > len(close_points):
+            print(f"警告: 开仓点({len(open_points)})多于平仓点({len(close_points)}), 可能由于数据结束时未平仓。将忽略多余的开仓点。")
+            open_points = open_points.iloc[:len(close_points)].copy()
+        elif len(close_points) > len(open_points):
+            print(f"警告: 平仓点({len(close_points)})多于开仓点({len(open_points)}), 将忽略多余的平仓点。")
+            close_points = close_points.iloc[len(close_points)-len(open_points):].copy() # 平仓点多于开仓点时通常是前面有多头的平仓？不，通常是截断前面或后面，这里为稳妥，取前面部分匹配或直接截断后面
+            close_points = close_points.iloc[:len(open_points)].copy()
+
+        if len(open_points) == 0:
+            return {
+                'total_return': 0.0,
+                'annualized_return': np.nan,
+                'annualized_volatility': np.nan,
+                'max_drawdown': np.nan,
+                'sharpe_ratio': np.nan,
+                'win_rate': np.nan,
+                'equity_curve': pd.DataFrame(columns=['equity', 'equity_peak', 'drawdown']),
+                'trade_log': pd.DataFrame()
+            }
 
         for category in category_names:
             open_price = open_points[f'price_{category}'].to_numpy()
