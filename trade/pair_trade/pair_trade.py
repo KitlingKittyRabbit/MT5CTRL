@@ -28,6 +28,7 @@ n_days = int(get_env("PAIR_TRADE_N_DAYS"))
 lot_b = float(get_env("PAIR_TRADE_LOT_B"))
 
 timeframe = get_env("PAIR_TRADE_TIMEFRAME")
+trading_timeframe = get_env("PAIR_TRADE_TRADING_TIMEFRAME")
 adf_threshold = float(get_env("PAIR_TRADE_ADF_THRESHOLD"))
 min_entry_zscore = float(get_env("PAIR_TRADE_MIN_ENTRY_ZSCORE"))
 take_profit_zscore = float(get_env("PAIR_TRADE_TAKE_PROFIT_ZSCORE"))
@@ -37,6 +38,9 @@ skip_weekend = parse_bool(get_env("PAIR_TRADE_SKIP_WEEKEND"))
 
 signal = mt5ctrl.Signal(account=account, password=password,  # type: ignore
                         server=server)  # type: ignore
+
+timeframe_seconds = {'S1': 1, 'M1': 60, 'M5': 300, 'M15': 900, 'M30': 1800, 'H1': 3600, 'H4': 14400, 'D1': 86400}
+sleep_seconds = timeframe_seconds.get(trading_timeframe, 1)
 
 # 获取品种的最小手数
 min_lot_a = signal.get_min_lot(category_a)
@@ -79,7 +83,7 @@ while True:
                 order_a.close_order()
             if order_b.retcode == 10009:
                 order_b.close_order()
-            time.sleep(1)
+            time.sleep(sleep_seconds)
             continue
 
         while True:
@@ -104,7 +108,7 @@ while True:
                 # 平仓
                 order_a.close_order()
                 order_b.close_order()
-                time.sleep(60)  # 避免频繁交易，停60秒后继续监控信号
+                time.sleep(max(60, sleep_seconds))  # 避免频繁交易，停顿后继续监控信号
                 break
-            time.sleep(1)
-    time.sleep(1)
+            time.sleep(sleep_seconds)
+    time.sleep(sleep_seconds)
